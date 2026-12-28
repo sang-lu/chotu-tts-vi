@@ -2,7 +2,7 @@
 
 A fork of [Chotu-TTS](https://github.com/KingNish24/chotu-tts) that reads Vietnamese in two voices: `thuc-doan` (female) and `adam` (male). The model has 898,886 parameters (3.6 MB), was trained on CPU, and learned both voices from the preset voices of VieNeu-TTS. Its quality is acceptable but below that teacher.
 
-This repository holds the code and notes only. The trained model, audio and datasets are not in git.
+This repository holds the code and notes. The trained model, its model card and voice samples are on Hugging Face: [luxuansang/chotu-tts-vi](https://huggingface.co/luxuansang/chotu-tts-vi). Audio and datasets are not in git.
 
 Everything from [Upstream Chotu-TTS](#upstream-chotu-tts) down is the original README and describes the English model and package.
 
@@ -26,9 +26,11 @@ Downloads and results go to `.local/vi/` inside the repository (ignored by git).
 
 ## Speak
 
-Speaking needs a trained model: copy `chotu_vi_vieneu.pt` to `.local/vi/model/`, or train one as described below.
+Speaking needs a trained model. Download the published one (or train your own as described below):
 
 ```bash
+curl -L --create-dirs -o .local/vi/model/chotu_vi_vieneu.pt \
+  https://huggingface.co/luxuansang/chotu-tts-vi/resolve/main/chotu_vi_vieneu.pt
 scripts/run_vi_speak.sh "Hôm nay trời đẹp quá." thuc-doan hello.wav
 # audio is written to .local/vi/out/hello.wav
 ```
@@ -78,7 +80,7 @@ Training containers have no network access, no extra capabilities and a read-onl
 | Training sentences | [Tatoeba](https://tatoeba.org) Vietnamese sentences, by Tatoeba and its contributors | CC BY 2.0 FR |
 | `data/vi_pilot_*.csv`, date sentences | Written for this project | CC0-1.0 |
 
-The licences are those stated by each source. Rights to the synthesized voices, especially for commercial use, have not had a legal review.
+The VieNeu-TTS model card states that the speakers behind its preset voices consented to AI training and synthetic speech, and that commercial use is allowed. These statements and the licences are as published by each source; they have not been independently verified or legally reviewed.
 
 More detail, including measurements: [training log](docs/notes/vi-pilot.md), [teacher notes](docs/notes/vi-teacher.md), [original plan](docs/vietnamese-plan.md).
 
