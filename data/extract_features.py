@@ -32,6 +32,9 @@ VOICES = [
 _WORKER_VOCAB: Path | None = None
 _WORKER_FEATS_DIR: Path | None = None
 _WORKER_COMPRESS: bool = False
+_WORKER_VOICES: list[str] | None = None
+_WORKER_STRICT_TEACHER: bool = False
+_WORKER_F0_TRACKER: str = "frame"
 
 
 def _read_wav(path: str | Path) -> np.ndarray:
@@ -45,24 +48,45 @@ def _read_wav(path: str | Path) -> np.ndarray:
     return np.asarray(wav, dtype=np.float32)
 
 
-def _durations_to_frames(row: dict, t80: int, n_ids: int) -> np.ndarray:
+def _durations_to_frames(row: dict, t80: int, n_ids: int, strict: bool = False) -> np.ndarray:
     """Convert Kokoro durations to 80 Hz integer frames summing to t80.
 
     Prefers `pred_dur` (raw per-phoneme durations in 600-sample / 25 ms
     frames, exact model timing) over word-level `durations` (start/end seconds).
     """
     pred_dur = row.get("pred_dur") or []
+    if strict:
+        if len(pred_dur) != n_ids:
+            raise ValueError(
+                f"{row.get('id', 'clip')}: pred_dur len {len(pred_dur)} != ids len {n_ids}"
+            )
+        values = np.asarray(pred_dur, dtype=np.float64)
+        if not np.isfinite(values).all() or np.any(values < 1) or not np.allclose(values, np.rint(values)):
+            raise ValueError(f"{row.get('id', 'clip')}: teacher pred_dur must contain positive integer frames")
+        frames = np.rint(values).astype(np.int64) * 2
+        if int(frames.sum()) != t80:
+            raise ValueError(
+                f"{row.get('id', 'clip')}: teacher durations sum {int(frames.sum())} "
+                f"!= audio frames {t80}; strict path will not interpolate or rescale"
+            )
+        return frames
     if pred_dur:
         secs = [max(float(v), 1.0) * 0.025 for v in pred_dur]
     else:
         durs = row.get("durations") or []
         secs = [float(d["dur"]) for d in durs if isinstance(d, dict) and d.get("dur") is not None]
     if len(secs) == 0:
+        if strict:
+            raise ValueError(f"{row.get('id', 'clip')}: teacher row has no pred_dur values")
         # Uniform split fallback.
         base = np.full(n_ids, t80 // max(n_ids, 1), dtype=np.int64)
         base[: t80 - int(base.sum())] += 1
         return base
     if len(secs) != n_ids:
+        if strict:
+            raise ValueError(
+                f"{row.get('id', 'clip')}: pred_dur len {len(secs)} != ids len {n_ids}"
+            )
         # Align by resampling the duration list to the id count.
         secs = np.interp(
             np.linspace(0, len(secs) - 1, n_ids), np.arange(len(secs)), secs
@@ -70,6 +94,15 @@ def _durations_to_frames(row: dict, t80: int, n_ids: int) -> np.ndarray:
     if n_ids > t80:
         raise ValueError(f"More phoneme ids ({n_ids}) than 80 Hz frames ({t80}).")
     frames = np.maximum(1, np.round(np.asarray(secs) * 80.0).astype(np.int64))
+    if strict:
+        # Bambu durations are 600-sample frames (25 ms); Chotu runs at 80 Hz,
+        # so each teacher frame is exactly two feature frames. Never rescale.
+        if int(frames.sum()) != t80:
+            raise ValueError(
+                f"{row.get('id', 'clip')}: teacher durations sum {int(frames.sum())} "
+                f"!= audio frames {t80}; strict path will not interpolate or rescale"
+            )
+        return frames
     # Reconcile to the actual audio length (duration sources may be approximate).
     if int(frames.sum()) != t80:
         frames = np.maximum(1, np.round(frames * (t80 / max(int(frames.sum()), 1))).astype(np.int64))
@@ -98,22 +131,29 @@ def _save_npz(path: Path, compress: bool, **arrays) -> None:
         np.savez(path, **arrays)
 
 
-def _worker_init(vocab_path: str, feats_dir: str, compress: bool) -> None:
-    global _WORKER_VOCAB, _WORKER_FEATS_DIR, _WORKER_COMPRESS
+def _worker_init(vocab_path: str, feats_dir: str, compress: bool,
+                 voices: list[str] | None = None, strict_teacher: bool = False,
+                 f0_tracker: str = "frame") -> None:
+    global _WORKER_VOCAB, _WORKER_FEATS_DIR, _WORKER_COMPRESS, _WORKER_VOICES, _WORKER_STRICT_TEACHER
+    global _WORKER_F0_TRACKER
     _WORKER_VOCAB = Path(vocab_path)
     _WORKER_FEATS_DIR = Path(feats_dir)
     _WORKER_COMPRESS = compress
+    _WORKER_VOICES = voices
+    _WORKER_STRICT_TEACHER = strict_teacher
+    _WORKER_F0_TRACKER = f0_tracker
 
 
 def _extract_one(task: tuple[int, dict, bool, float | None, float | None]) -> tuple[int, dict, np.ndarray | None]:
     """Extract one clip. Returns (index, output_record, raw_log_energy_or_None)."""
     idx, row, resume, e_mean, e_std = task
-    from chotu_tts.cli.textnorm import text_to_phoneme_ids
-
     assert _WORKER_VOCAB is not None and _WORKER_FEATS_DIR is not None
     clip_id = row.get("id", "clip")
     voice = row.get("voice") or "af_bella"
-    spk_id = VOICES.index(voice) if voice in VOICES else 0
+    speaker_names = _WORKER_VOICES or VOICES
+    if _WORKER_STRICT_TEACHER and voice not in speaker_names:
+        raise ValueError(f"{clip_id}: unknown teacher voice {voice!r}; expected one of {speaker_names}")
+    spk_id = speaker_names.index(voice) if voice in speaker_names else 0
     final_path = _WORKER_FEATS_DIR / f"{clip_id}.npz"
     raw_path = _WORKER_FEATS_DIR / f"{clip_id}.raw.npz"
 
@@ -138,15 +178,32 @@ def _extract_one(task: tuple[int, dict, bool, float | None, float | None]) -> tu
         rec["n_frames"] = t80
         return idx, rec, le
 
-    ids = np.asarray(text_to_phoneme_ids(row["text"], _WORKER_VOCAB, voice), dtype=np.int64)
+    if _WORKER_STRICT_TEACHER:
+        if "ids" not in row:
+            raise ValueError(f"{clip_id}: strict teacher row has no stored ids")
+        source_ids = np.asarray(row["ids"])
+        try:
+            ids = source_ids.astype(np.int64)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"{clip_id}: teacher ids must be integer-valued") from exc
+        if not np.array_equal(source_ids, ids):
+            raise ValueError(f"{clip_id}: teacher ids must be integer-valued")
+        if ids.ndim != 1 or len(ids) < 3 or int(ids[0]) != 0 or int(ids[-1]) != 0:
+            raise ValueError(f"{clip_id}: teacher ids must be a 1-D [0, ..., 0] sequence")
+        if np.any(ids < 0) or np.any(ids >= 179):
+            raise ValueError(f"{clip_id}: teacher id outside Chotu embedding range [0, 179)")
+    else:
+        from chotu_tts.cli.textnorm import text_to_phoneme_ids
+        ids = np.asarray(row["ids"] if row.get("ids") is not None else
+                         text_to_phoneme_ids(row["text"], _WORKER_VOCAB, voice), dtype=np.int64)
     wav = _read_wav(row["audio_path"])
     t80 = n_frames_80hz(len(wav))
-    durs = _durations_to_frames(row, t80, len(ids))
+    durs = _durations_to_frames(row, t80, len(ids), strict=_WORKER_STRICT_TEACHER)
     if int(durs.sum()) != t80:
         raise ValueError(f"{clip_id}: durations sum {int(durs.sum())} != frames {t80}")
 
     le = compute_log_energy_80hz(wav, t80)
-    feats = extract_80hz_features(wav, t80)
+    feats = extract_80hz_features(wav, t80, f0_tracker=_WORKER_F0_TRACKER)
     for name, arr in (
         ("mcep", feats["mcep"]),
         ("bap", feats["bap"]),
@@ -236,9 +293,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--workers", type=int, default=default_workers, help="Number of worker processes")
     ap.add_argument("--compress", action="store_true", help="Use np.savez_compressed (smaller files, slower)")
     ap.add_argument("--resume", action="store_true", help="Skip clips that already have extracted .npz files")
+    ap.add_argument("--voices", default=None,
+                    help="Comma-separated ordered speaker IDs; enables strict stored-teacher-IDs mode")
+    ap.add_argument("--f0-tracker", choices=("frame", "viterbi"), default="frame",
+                    help="F0 estimator; viterbi suppresses octave jumps on low or creaky voices. "
+                         "Do not mix trackers in one --out-dir")
     args = ap.parse_args(argv)
-
-    from chotu_tts.cli.hub import get_vocab_path
 
     manifest = Path(args.manifest)
     out_dir = Path(args.out_dir)
@@ -282,7 +342,13 @@ def main(argv: list[str] | None = None) -> int:
             e_mean = float(en["mean"])
             e_std = float(en["std"])
 
-    vocab_path = str(Path(args.vocab) if args.vocab else get_vocab_path())
+    voices = [v.strip() for v in args.voices.split(",") if v.strip()] if args.voices else None
+    strict_teacher = voices is not None
+    if strict_teacher and not args.vocab:
+        vocab_path = ""
+    else:
+        from chotu_tts.cli.hub import get_vocab_path
+        vocab_path = str(Path(args.vocab) if args.vocab else get_vocab_path())
     workers = max(1, int(args.workers))
     tasks = [(i, row, bool(args.resume), e_mean, e_std) for i, row in enumerate(valid_rows)]
 
@@ -292,7 +358,8 @@ def main(argv: list[str] | None = None) -> int:
         ProcessPoolExecutor(
             max_workers=workers,
             initializer=_worker_init,
-            initargs=(vocab_path, str(feats_dir), bool(args.compress)),
+            initargs=(vocab_path, str(feats_dir), bool(args.compress), voices, strict_teacher,
+                      args.f0_tracker),
         )
         if workers > 1
         else _NullCtx()
@@ -300,7 +367,8 @@ def main(argv: list[str] | None = None) -> int:
         pbar = _make_pbar(len(tasks), "extract")
         try:
             if ex is None:
-                _worker_init(vocab_path, str(feats_dir), bool(args.compress))
+                _worker_init(vocab_path, str(feats_dir), bool(args.compress), voices, strict_teacher,
+                             args.f0_tracker)
                 for t in tasks:
                     results.append(_extract_one(t))
                     if pbar is not None:
@@ -350,6 +418,7 @@ def main(argv: list[str] | None = None) -> int:
             "formula": "z-scored log(rms(win=600, hop=300) + 1e-4)",
         },
         "n_clips": len(out_rows),
+        "f0_tracker": args.f0_tracker,
         "sample_rate": FS,
         "hop_samples": HOP_80HZ,
         "frame_rate_hz": 80,

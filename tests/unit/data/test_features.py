@@ -85,6 +85,60 @@ def test_durations_to_frames_scales_to_audio():
         sys.path.pop(0)
 
 
+def test_strict_teacher_durations_never_rescale_or_interpolate():
+    sys.path.insert(0, str(DATA))
+    try:
+        from extract_features import _durations_to_frames
+
+        # 600-sample teacher frames map to two 80 Hz feature frames each.
+        d = _durations_to_frames({"id": "ok", "pred_dur": [2, 3, 2]}, t80=14, n_ids=3, strict=True)
+        np.testing.assert_array_equal(d, [4, 6, 4])
+        with np.testing.assert_raises_regex(ValueError, "will not interpolate or rescale"):
+            _durations_to_frames({"id": "bad", "pred_dur": [2, 3, 2]}, t80=15, n_ids=3, strict=True)
+        with np.testing.assert_raises_regex(ValueError, "pred_dur len 2 != ids len 3"):
+            _durations_to_frames({"id": "bad", "pred_dur": [2, 3]}, t80=10, n_ids=3, strict=True)
+        with np.testing.assert_raises_regex(ValueError, "positive integer frames"):
+            _durations_to_frames({"id": "bad", "pred_dur": [2, 1.5, 2]}, t80=11, n_ids=3, strict=True)
+    finally:
+        sys.path.pop(0)
+
+
+def test_strict_teacher_rejects_unknown_voice_and_out_of_range_ids(tmp_path):
+    sys.path.insert(0, str(DATA))
+    try:
+        from extract_features import _extract_one, _worker_init
+
+        _worker_init("", str(tmp_path), False, ["vi_nu6_nam", "vi_nam8_nam"], True)
+        base = {"id": "bad", "text": "unused", "audio_path": str(tmp_path / "missing.wav"),
+                "ids": [0, 20, 0], "pred_dur": [1, 2, 1]}
+        with np.testing.assert_raises_regex(ValueError, "unknown teacher voice"):
+            _extract_one((0, {**base, "voice": "not-a-bambu-voice"}, False, None, None))
+        with np.testing.assert_raises_regex(ValueError, "outside Chotu embedding range"):
+            _extract_one((0, {**base, "voice": "vi_nu6_nam", "ids": [0, 179, 0]}, False, None, None))
+    finally:
+        sys.path.pop(0)
+
+
+def test_extract_features_strict_teacher_uses_manifest_ids_without_vocab_download(tmp_path):
+    wav_path = tmp_path / "teacher.wav"
+    _write_wav(wav_path, _tone(1.0))
+    manifest = tmp_path / "manifest.jsonl"
+    row = {"id": "teacher", "text": "not re-tokenized", "voice": "vi_nam8_nam",
+           "audio_path": str(wav_path), "ids": [0, 41, 42, 0], "pred_dur": [10, 19, 10, 1]}
+    manifest.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    out = tmp_path / "out"
+    result = subprocess.run(
+        [sys.executable, str(DATA / "extract_features.py"), "--manifest", str(manifest),
+         "--out-dir", str(out), "--voices", "vi_nu6_nam,vi_nam8_nam"],
+        capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    with np.load(out / "feats" / "teacher.npz") as feat:
+        np.testing.assert_array_equal(feat["ids"], [0, 41, 42, 0])
+        np.testing.assert_array_equal(feat["durs"], [20, 38, 20, 2])
+        assert int(feat["spk_id"]) == 1
+
+
 def test_extract_features_cli(tmp_path):
     wav_path = tmp_path / "a.wav"
     _write_wav(wav_path, _tone(1.0))
@@ -159,3 +213,49 @@ def test_extract_features_no_audio_manifest_fails_clearly(tmp_path):
     )
     assert r.returncode != 0
     assert "No rows with audio" in r.stderr
+
+
+def test_viterbi_f0_tracker_bridges_octave_jump():
+    sys.path.insert(0, str(DATA))
+    try:
+        from features import extract_80hz_features, n_frames_80hz
+
+        # 100 Hz voice whose middle section is almost pure second harmonic, so a
+        # single-frame estimate jumps to 200 Hz there.
+        t = np.arange(24000) / 24000
+        fundamental = np.sin(2 * np.pi * 100 * t)
+        harmonic = np.sin(2 * np.pi * 200 * t)
+        weak = (t > 0.4) & (t < 0.6)
+        wav = (0.3 * np.where(weak, harmonic + 0.05 * fundamental, fundamental + 0.5 * harmonic)).astype(np.float32)
+        t80 = n_frames_80hz(len(wav))
+
+        per_frame = extract_80hz_features(wav, t80)
+        tracked = extract_80hz_features(wav, t80, f0_tracker="viterbi")
+
+        np.testing.assert_array_equal(tracked["voicing"], per_frame["voicing"])
+        middle = slice(36, 45)
+        assert np.all(np.exp(per_frame["log_f0"][middle]) > 180)
+        np.testing.assert_allclose(np.exp(tracked["log_f0"][middle]), 100, rtol=0.05)
+    finally:
+        sys.path.pop(0)
+
+
+def test_viterbi_f0_tracker_keeps_low_pitch_with_weak_fundamental():
+    sys.path.insert(0, str(DATA))
+    try:
+        from features import extract_80hz_features, n_frames_80hz
+
+        # Low voice with a strong second harmonic: the window taper of a plain
+        # autocorrelation favors the doubled pitch.
+        t = np.arange(24000) / 24000
+        wav = sum(a * np.sin(2 * np.pi * f * t) for f, a in ((80, 0.05), (160, 0.3), (240, 0.05))).astype(np.float32)
+        t80 = n_frames_80hz(len(wav))
+
+        per_frame = extract_80hz_features(wav, t80)
+        tracked = extract_80hz_features(wav, t80, f0_tracker="viterbi")
+
+        middle = slice(10, 70)
+        assert np.all(np.exp(per_frame["log_f0"][middle]) > 150)
+        np.testing.assert_allclose(np.exp(tracked["log_f0"][middle]), 80, rtol=0.03)
+    finally:
+        sys.path.pop(0)

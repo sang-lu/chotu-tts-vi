@@ -124,6 +124,70 @@ def estimate_f0_autocorr(
     return f0, voicing
 
 
+def estimate_f0_tracked(
+    frames: np.ndarray, fs: int = FS, fmin: float = 60.0, fmax: float = 450.0,
+    jump_cost: float = 1.0, prior_cost: float = 0.3, n_candidates: int = 8,
+    octave_cost: float = 0.02,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Autocorrelation F0 with a continuity constraint, for voices where the
+    strongest peak of a single frame is often an octave (or formant) error.
+
+    Voicing is decided exactly as in ``estimate_f0_autocorr``. For voiced frames
+    the autocorrelation is divided by that of the analysis window (otherwise the
+    window taper favors short lags and doubles low pitches), then the lag is
+    chosen by Viterbi over the strongest peaks of each voiced run, penalizing
+    pitch jumps and distance from the clip median. ``frames`` must be windowed
+    with the feature analysis window.
+    """
+    f0, voicing = estimate_f0_autocorr(frames, fs=fs, fmin=fmin, fmax=fmax)
+    voiced = np.flatnonzero(voicing > 0.5)
+    if not len(voiced):
+        return f0, voicing
+    lag_min = max(1, int(fs / fmax))
+    lag_max = min(frames.shape[1] // 2, int(fs / fmin))
+    x = frames[voiced] - frames[voiced].mean(axis=1, keepdims=True)
+    spec = np.fft.rfft(x, n=2 * frames.shape[1], axis=1)
+    ac = np.fft.irfft(spec * np.conj(spec), n=2 * frames.shape[1], axis=1)[:, : lag_max + 2]
+    ac = ac / (ac[:, :1] + 1e-12)
+    window = np.fft.rfft(_W_COLA_SQRT, n=2 * frames.shape[1])
+    window_ac = np.fft.irfft(window * np.conj(window), n=2 * frames.shape[1])[: lag_max + 2]
+    ac = ac * (window_ac[0] / window_ac)
+
+    cand_f, cand_v = [], []
+    for row in ac:
+        mid = row[lag_min : lag_max + 1]
+        peaks = np.flatnonzero(
+            (mid > row[lag_min - 1 : lag_max]) & (mid >= row[lag_min + 1 : lag_max + 2])
+        )
+        if not len(peaks):
+            peaks = np.array([int(np.argmax(mid))])
+        peaks = peaks[np.argsort(mid[peaks])[::-1][:n_candidates]] + lag_min
+        y0, y1, y2 = row[peaks - 1], row[peaks], row[peaks + 1]
+        denom = y0 - 2.0 * y1 + y2
+        flat = np.abs(denom) <= 1e-9
+        shift = np.where(flat, 0.0, 0.5 * (y0 - y2) / np.where(flat, 1.0, denom))
+        cand_f.append(np.clip(fs / (peaks + np.clip(shift, -1.0, 1.0)), fmin, fmax))
+        cand_v.append(y1)
+
+    # A slight preference for short lags keeps subharmonics of a periodic frame out.
+    strength = [v + octave_cost * np.log2(f / fmin) for f, v in zip(cand_f, cand_v)]
+    median = float(np.median([f[np.argmax(v)] for f, v in zip(cand_f, strength)]))
+    local = [-v + prior_cost * np.abs(np.log2(f / median)) for f, v in zip(cand_f, strength)]
+    breaks = np.flatnonzero(np.diff(voiced) > 1) + 1
+    for run in np.split(np.arange(len(voiced)), breaks):
+        total, back = local[run[0]], []
+        for prev, cur in zip(run[:-1], run[1:]):
+            step = total[:, None] + jump_cost * np.abs(np.log2(cand_f[cur][None, :] / cand_f[prev][:, None]))
+            back.append(np.argmin(step, axis=0))
+            total = step.min(axis=0) + local[cur]
+        best = int(np.argmin(total))
+        for k in range(len(run) - 1, -1, -1):
+            f0[voiced[run[k]]] = cand_f[run[k]][best]
+            if k:
+                best = int(back[k - 1][best])
+    return f0, voicing
+
+
 def interpolate_log_f0(f0: np.ndarray, voicing: np.ndarray) -> np.ndarray:
     t_len = len(f0)
     voiced_idx = np.where((voicing > 0.5) & (f0 > 40.0))[0]
@@ -149,8 +213,12 @@ def compute_log_energy_80hz(wav: np.ndarray, t80: int) -> np.ndarray:
     return np.log(rms + 1e-4).astype(np.float32)
 
 
-def extract_80hz_features(wav: np.ndarray, t80: int) -> dict[str, np.ndarray]:
-    """Extract native 80 Hz mcep48, bap, log_f0, voicing from 24 kHz mono PCM."""
+def extract_80hz_features(wav: np.ndarray, t80: int, f0_tracker: str = "frame") -> dict[str, np.ndarray]:
+    """Extract native 80 Hz mcep48, bap, log_f0, voicing from 24 kHz mono PCM.
+
+    ``f0_tracker="viterbi"`` uses ``estimate_f0_tracked``; the default keeps the
+    per-frame estimator the release weights were prepared with.
+    """
     x = np.asarray(wav, dtype=np.float32).ravel()
     target_len = t80 * HOP_80HZ + OVERLAP
     x_pad = np.zeros(target_len, dtype=np.float32)
@@ -164,7 +232,8 @@ def extract_80hz_features(wav: np.ndarray, t80: int) -> dict[str, np.ndarray]:
     )
     win_frames = frames * _W_COLA_SQRT[None, :]
 
-    f0, voicing = estimate_f0_autocorr(win_frames, fs=FS)
+    estimate = {"frame": estimate_f0_autocorr, "viterbi": estimate_f0_tracked}[f0_tracker]
+    f0, voicing = estimate(win_frames, fs=FS)
     log_f0 = interpolate_log_f0(f0, voicing)
 
     spec = np.fft.rfft(win_frames, n=N_FFT, axis=1)
