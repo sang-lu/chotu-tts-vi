@@ -1,5 +1,7 @@
 # Vietnamese CPU pilot
 
+Historical log of the work, with measurements. Setup and run instructions are in the [README](../../README.md). Paths such as `pilot/...` are relative to the data folder (`VI_DATA_DIR`).
+
 ## Pipeline files
 
 - `data/generate_vi_dataset.py` runs the pinned Bambu Breeze ONNX teacher on CPU. It records the teacher token sequence, including Chotu's leading and trailing `0`, and the effective `pred_dur` vector. The two ordered speakers are `vi_nu6_nam` (speaker 0) and `vi_nam8_nam` (speaker 1). Generation resumes by the `(voice, text)` pair already present in `manifest.jsonl`; an interrupted WAV without a manifest row is safely regenerated.
@@ -23,24 +25,9 @@ The optional stage-3 initialization is the official Chotu v0.3 release checkpoin
 
 ## Run
 
-The official checkpoint and the sentence file live under `/data/OpenBot/Shared/chotu-tts-vi/pilot/` (`chotu_tts_v0_3.pt`, `input/vi_sentences.tsv`). The launcher checks files through `/data` (or `HOST_DATA_ROOT` when run on the host) and mounts them by their host paths.
+See the [README](../../README.md) for image builds, downloads and commands. `run_vi_pilot.sh` targets 5 audio hours per voice, then stage 1 to 10,000 steps, stage 2 to 40,000 total steps (30,000 additional, since it resumes stage 1) and stage 3 to 20,000 steps. Every stage resumes from its latest checkpoint.
 
-```bash
-export PATH=/data/.local/bin:$PATH
-DETACH=1 /data/Source/chotu-tts-vi/scripts/run_vi_pilot.sh
-docker logs -f chotu-vi-pilot-run
-```
-
-This launches the restricted CPU container (`--network none`, dropped capabilities, no-new-privileges, UID/GID 1000, 16 CPUs, no Docker socket). Default targets are 5 audio hours per voice, then stage 1 to 10,000 steps, stage 2 to 40,000 total steps (30,000 additional, since it resumes stage 1) and stage 3 to 20,000 steps. Every stage resumes from its latest checkpoint when the same command is run again (remove the stopped container first). `--save-every 1000` is retained.
-
-For a short end-to-end smoke run:
-
-```bash
-export PATH=/data/.local/bin:$PATH
-SMOKE=1 /data/Source/chotu-tts-vi/scripts/run_vi_pilot.sh
-```
-
-Smoke mode uses four training prompts per voice, two held-out prompts per voice and 20/40/20 steps. Real results go to `pilot/run/`, smoke results to `pilot/smoke/` (`RUN_NAME` overrides this).
+Smoke mode (`SMOKE=1`) uses four training prompts per voice, two held-out prompts per voice and 20/40/20 steps. Real results go to `pilot/run/`, smoke results to `pilot/smoke/` (`RUN_NAME` overrides this).
 
 ## Alignment and pitfalls
 
@@ -57,7 +44,7 @@ The restricted CPU container completed the full miniature path with 8 train clip
 
 Measured with 16 PyTorch threads and the requested batch sizes (stage 1/2 batch 16; stage 3 batch 4): stage 1 took 1.5 s for 20 steps, stage 2 took 2.0 s for 20 updates, and stage 3 took 4.4 s for 20 steps. Eight short teacher clips generated in about 6 s; four holdout clips also took about 6 s. Eight feature extractions took about 0.9 s. At those smoke rates, a straight-line estimate for the requested training targets is roughly 13 min (stage 1, 10k), 33 min (stage 2, 20k additional), and 73 min (stage 3, 20k), or about 2 hours of training. This is a rough estimate: the smoke set is tiny and real audio durations, CPU scheduling, and data loading may change throughput. The previous measured Bambu rate was about 10x real time; 10 audio hours therefore suggest about 1 hour of generation. At about 35x real time for feature extraction, 10 hours suggest about 17 min. A full run may take around 3 hours total, before resume or retries.
 
-The smoke was executed using the same pinned image and security flags with a streamed input bundle because the Docker host bind-root path (`/data/docker-data/openbot-personal`) is not visible inside this agent container. The host launcher in `scripts/run_vi_pilot.sh` was syntax-checked, but its host-side bind mounts were not exercised here. The full 5-hour-per-voice Common Voice run has not been generated or trained. Student tone intelligibility, regional voice quality, commercial voice rights, and a human listening review remain unverified.
+That first smoke run did not exercise the launcher's bind mounts. The launchers were later smoke-run end to end from a clean copy (2026-12-28). Student tone intelligibility, regional voice quality, commercial voice rights, and a human listening review were unverified at this point.
 
 ## Pilot result (2026-12-26, CPU, 16 threads)
 
@@ -109,7 +96,7 @@ The pinned teacher normalizer reads "ngày 5 tháng 4 năm 2025" as "ngày năm 
 
 ### Date fine-tune (CPU)
 
-`scripts/run_vi_dates_finetune.sh` reproduces it in about 2 hours on 16 threads.
+`scripts/run_vi_dates_finetune.sh` runs this step (about 2 hours on 16 threads in the original run). The original started from a manually probed predictor (step 55,000, see above); the script now starts from the pilot stage-2 checkpoint.
 
 - Data: 600 date sentences in two voices (1,200 clips, 1.4 h) from `scripts/make_vi_date_sentences.py` (frames written for this project, CC0-1.0), voiced by the same pinned teacher. 25 pilot clips whose text the rule rewrites were left out, giving 13,279 pilot clips plus 1,200 date clips.
 - Training from the step 55,000 predictor: 5,000 steps on the duration head only (stage 1), then 30,000 decoder steps (stage 2, 400-frame crops, batch 8, lr 3e-4 cosine). Final checkpoint: `pilot/dates/stage2/checkpoints/v03_s2_step90000.pt`, used with the release vocoder.
@@ -130,7 +117,7 @@ The project owner still hears both voices as flat and unnatural. Findings:
 
 - The student already follows the Bambu teacher's pitch: std of voiced pitch 3.3 / 4.1 semitones (female / male) against 3.5 / 4.1 for the teacher on general sentences, and 3.3 for male read speech (30 FLEURS clips, CC BY 4.0). Pitch spread includes lexical tones, so it does not measure phrasing or rhythm.
 - Bambu Breeze states it was trained only on synthetic audio. That is a likely ceiling on how natural any student of it can sound (not proven).
-- Candidate teacher to compare: VieNeu-TTS v3 Turbo (`pnnbao-ump/VieNeu-TTS-v3-Turbo`, snapshot b5daee7, SDK 3.7.1, Apache-2.0). Its card says preset-voice speakers consented to AI training and synthetic speech and allows commercial use; the training corpus is not disclosed. Image: `vieneu.Dockerfile` in the shared folder (needs `tokenizers<1`).
+- Candidate teacher to compare: VieNeu-TTS v3 Turbo (`pnnbao-ump/VieNeu-TTS-v3-Turbo`, snapshot b5daee7, SDK 3.7.1, Apache-2.0). Its card says preset-voice speakers consented to AI training and synthetic speech and allows commercial use; the training corpus is not disclosed. Image: `docker/vi-vieneu.Dockerfile` (needs `tokenizers<1`).
 - Open issues before using it: it gives no phoneme durations (an alignment step is needed), it sampled about 3 s of compute per second of audio on 16 threads, and it is non-deterministic, so a small regression model may average its variation back out.
 - Comparison audio: `pilot/listen-v5/`.
 
@@ -144,7 +131,7 @@ Data and alignment:
 - `data/generate_vieneu_dataset.py` (`synth`, then `align`): 9,200 clips generated, 9,198 kept, 5.86 h of audio. Synthesis took about 63 min with 8 processes of 2 threads each (about 0.18 s of compute per second of audio; the slower figure above was for a single process).
 - Durations come from `data/vi_align.py`, using the StyleTTS2 text aligner shipped with Bambu Breeze (`weights/asr_aligner.pth`, sha256 14e128206d1a39920f018c3e4bd89e3cbe3d7a2d9b4e6aeb54ea7a096b09c7d2). On 80 Bambu clips with known durations the mean boundary error was 0.68 frames (25 ms per frame), 97.5% within 2 frames.
 
-Training (`scripts/run_vi_vieneu_finetune.sh`, CPU only, about 2.3 h): starts from the date fine-tune checkpoint (step 90,000), duration head 5,000 steps, decoder 30,000 steps, text encoder frozen. Final checkpoint: `pilot/vieneu/stage2/checkpoints/v03_s2_step125000.pt`.
+Training (an earlier version of `scripts/run_vi_vieneu_finetune.sh`, CPU only, about 2.3 h): starts from the date fine-tune checkpoint (step 90,000), duration head 5,000 steps, decoder 30,000 steps, text encoder frozen. Final checkpoint: `pilot/vieneu/stage2/checkpoints/v03_s2_step125000.pt`.
 
 Holdout metrics, before to after (the teacher samples randomly, so frame metrics against one rendition overstate the error):
 
@@ -193,6 +180,8 @@ ASR syllable error (faster-whisper large-v3-turbo, 19 general sentences per voic
 Date sentences (20 per voice), full run with fine-tuned vocoder: Thục Đoan 6.1% (teacher 3.4%, trial 2.1%), Adam 0.3% (teacher 1.2%, trial 4.0%). Most of the Thục Đoan errors are the recognizer writing "mười năm" as the number 15; "xóm" heard as "sóng" also recurs.
 
 Scoring below the teacher does not mean the model sounds better than the teacher: ASR only measures whether the words can be recognized. Naturalness still needs listening.
+
+The script now runs all of this on one data set: synthesis, the three predictor stages, the vocoder fine-tune (on the large set, not the trial set) and `scripts/export_vi_model.py`. It starts from the date fine-tune checkpoint and has no separate trial stage; a full run in this form has not been done. `scripts/make_vi_vieneu_lists.py` rebuilds the sentence lists, identical to the ones used here, and the export script reproduces the final model from its two checkpoints.
 
 Listening samples: `pilot/listen-v7/` (1 = full run with fine-tuned vocoder, 2 = VieNeu teacher, 3 = trial model).
 

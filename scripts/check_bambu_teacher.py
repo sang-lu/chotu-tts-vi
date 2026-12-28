@@ -20,8 +20,8 @@ import tarfile
 import tempfile
 
 REPO = Path(__file__).resolve().parents[1]
-DEFAULT_TEACHER = Path("/data/OpenBot/Shared/chotu-tts-vi/bambu-breeze-53ef1c1")
-IMAGE = "chotu-tts-samples:local"
+DEFAULT_TEACHER = Path(os.environ.get("VI_DATA_DIR") or REPO / ".local/vi") / "bambu-breeze-53ef1c1"
+IMAGE = os.environ.get("PILOT_IMAGE", "chotu-tts-samples:local")
 VOICES = ("vi_nu6_nam", "vi_nam8_nam")
 TEST_TEXT = "Ma, má, mà, mả, mã, mạ. Đường về ngày 26/12/2026, lúc 8h30, dài 12 km."
 
@@ -210,7 +210,7 @@ def host_run(teacher: Path) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--teacher-dir", type=Path, default=DEFAULT_TEACHER,
-                        help="local Bambu checkout (default: the shared pinned snapshot)")
+                        help="local Bambu checkout (default: VI_DATA_DIR/bambu-breeze-53ef1c1)")
     parser.add_argument("--inside-container", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     return in_container() if args.inside_container else host_run(args.teacher_dir)

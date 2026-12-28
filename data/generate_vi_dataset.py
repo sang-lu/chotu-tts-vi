@@ -105,7 +105,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--exclude-input", default=None,
                     help="Optional text CSV/TSV kept out of training, such as the holdout set")
     ap.add_argument("--out-dir", required=True)
-    ap.add_argument("--teacher-dir", default="/data/OpenBot/Shared/chotu-tts-vi/bambu-breeze-53ef1c1")
+    data_dir = os.environ.get("VI_DATA_DIR") or Path(__file__).resolve().parents[1] / ".local/vi"
+    ap.add_argument("--teacher-dir", default=str(Path(data_dir) / "bambu-breeze-53ef1c1"))
     ap.add_argument("--target-hours", type=float, default=5.0, help="Target audio per voice")
     ap.add_argument("--voices", default=",".join(VOICES))
     ap.add_argument("--workers", type=int, default=4)

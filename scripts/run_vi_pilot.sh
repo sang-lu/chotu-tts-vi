@@ -2,32 +2,16 @@
 set -euo pipefail
 
 # Host launcher. The image has the Python stack; the container has no network,
-# capabilities, host secrets, or Docker socket. /data on OpenBot maps to this
-# host root on the Docker daemon.
-HOST_DATA_ROOT="${HOST_DATA_ROOT:-/data/docker-data/openbot-personal}"
-IMAGE="${PILOT_IMAGE:-chotu-tts-samples:local}"
-REPO_HOST="$HOST_DATA_ROOT/Source/chotu-tts-vi"
-TEACHER_HOST="$HOST_DATA_ROOT/OpenBot/Shared/chotu-tts-vi/bambu-breeze-53ef1c1"
-PILOT_HOST="$HOST_DATA_ROOT/OpenBot/Shared/chotu-tts-vi/pilot"
-# The same files as seen by this shell: /data inside OpenBot, HOST_DATA_ROOT on the host.
-LOCAL_DATA_ROOT="${LOCAL_DATA_ROOT:-/data}"
-[[ -d "$LOCAL_DATA_ROOT/Source/chotu-tts-vi" ]] || LOCAL_DATA_ROOT="$HOST_DATA_ROOT"
-PILOT_LOCAL="$LOCAL_DATA_ROOT/OpenBot/Shared/chotu-tts-vi/pilot"
+# capabilities, host secrets, or Docker socket. Paths: see vi_env.sh.
+source "$(dirname "${BASH_SOURCE[0]}")/vi_env.sh"
 # Smoke and real runs never share outputs, so smoke checkpoints are never resumed.
 if [[ "${SMOKE:-0}" == 1 ]]; then RUN_NAME="${RUN_NAME:-smoke}"; else RUN_NAME="${RUN_NAME:-run}"; fi
 CONTAINER_NAME="${CONTAINER_NAME:-chotu-vi-pilot-$RUN_NAME}"
 VOICES="vi_nu6_nam,vi_nam8_nam"
 
-if [[ ! -d "$LOCAL_DATA_ROOT/Source/chotu-tts-vi" || ! -d "$LOCAL_DATA_ROOT/OpenBot/Shared/chotu-tts-vi/bambu-breeze-53ef1c1" ]]; then
-  echo "Expected repo and pinned Bambu snapshot below HOST_DATA_ROOT=$HOST_DATA_ROOT" >&2
-  exit 2
-fi
-mkdir -p "$PILOT_LOCAL/input" "$PILOT_LOCAL/$RUN_NAME"
-if [[ ! -f "$PILOT_LOCAL/chotu_tts_v0_3.pt" ]]; then
-  echo "Missing v0.3 release checkpoint: $PILOT_LOCAL/chotu_tts_v0_3.pt" >&2
-  echo "Place the official chotu_tts_v0_3.pt there before running (Apache-2.0)." >&2
-  exit 2
-fi
+require_file "$TEACHER_DIR/onnx/bambu_synth.onnx" "run scripts/fetch_vi_assets.sh"
+require_file "$PILOT_DIR/chotu_tts_v0_3.pt" "official v0.3 release checkpoint, run scripts/fetch_vi_assets.sh"
+mkdir -p "$PILOT_DIR/input" "$PILOT_DIR/$RUN_NAME"
 
 if [[ "${SMOKE:-0}" == 1 ]]; then
   TEXT_IN=/repo/data/vi_pilot_smoke.csv
@@ -47,19 +31,17 @@ else
   S3="${STAGE3_STEPS:-20000}"
 fi
 
-if [[ "${SMOKE:-0}" != 1 && ! -f "$PILOT_LOCAL/input/vi_sentences.tsv" ]]; then
-  echo "Build $PILOT_LOCAL/input/vi_sentences.tsv with scripts/prepare_vi_sentences.py" >&2
-  exit 2
+if [[ "${SMOKE:-0}" != 1 ]]; then
+  require_file "$PILOT_DIR/input/vi_sentences.tsv" "run scripts/fetch_vi_assets.sh"
 fi
 
-export PATH="/data/.local/bin:$PATH"
 # DETACH=1 keeps the container running in the background; follow it with "docker logs -f".
 if [[ "${DETACH:-0}" == 1 ]]; then RUN_MODE=(-d); else RUN_MODE=(--rm -i); fi
 docker run "${RUN_MODE[@]}" --name "$CONTAINER_NAME" --network none --cap-drop ALL \
-  --security-opt no-new-privileges --user 1000:1000 --cpus 16 \
+  --security-opt no-new-privileges --user "$RUN_USER" --cpus "$CPUS" \
   --read-only --tmpfs /tmp:rw,nosuid,nodev,noexec,size=2g --pids-limit 256 \
-  -v "$REPO_HOST:/repo:ro" -v "$TEACHER_HOST:/teacher:ro" \
-  -v "$PILOT_HOST:/pilot:rw" -w /repo \
+  -v "$HOST_REPO_DIR:/repo:ro" -v "$HOST_DATA_DIR/$TEACHER_NAME:/teacher:ro" \
+  -v "$HOST_DATA_DIR/pilot:/pilot:rw" -w /repo \
   -e VOICES="$VOICES" -e TEXT_IN="$TEXT_IN" -e TARGET_HOURS="$TARGET_HOURS" \
   -e GEN_LIMIT="$GEN_LIMIT" -e HOLDOUT_LIMIT="$HOLDOUT_LIMIT" \
   -e S1="$S1" -e S2="$S2" -e S3="$S3" -e SMOKE="${SMOKE:-0}" \
